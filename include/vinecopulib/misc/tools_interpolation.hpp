@@ -106,10 +106,17 @@ private:
   ptrdiff_t find_cell(double x) const;
   void update_cell_lookup();
   void update_cached_integrals();
-  double cond_quantile(double u_cond,
-                       double p,
-                       size_t cond_var,
-                       Eigen::VectorXd& knots) const;
+  // the grid, the cumulative integrals and the totals of the lines that a
+  // conditioning variable holds fixed
+  struct CondTables
+  {
+    const Eigen::MatrixXd& v;
+    const Eigen::MatrixXd& cum;
+    const Eigen::VectorXd& tot;
+  };
+  CondTables cond_tables(size_t cond_var) const;
+  double cond_cdf(double u_cond, double upr, size_t cond_var) const;
+  double cond_quantile(double u_cond, double p, size_t cond_var) const;
 
   Eigen::VectorXd grid_points_;
   Eigen::MatrixXd values_;
@@ -125,6 +132,9 @@ private:
   Eigen::MatrixXd values_t_;
   Eigen::MatrixXd row_cum_int_;
   Eigen::MatrixXd col_cum_int_;
+  // the total integral of each row and column
+  Eigen::VectorXd row_tot_;
+  Eigen::VectorXd col_tot_;
 };
 }
 }

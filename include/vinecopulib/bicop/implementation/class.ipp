@@ -2142,6 +2142,7 @@ Bicop::fit(const Eigen::MatrixXd& u, const FitControlsBicop& controls)
   check_weights_size(w, u);
   tools_eigen::remove_nans(u_no_nan, w);
 
+  bicop_->num_threads_ = std::max<size_t>(controls.get_num_threads(), 1);
   bicop_->fit(prep_for_abstract(u_no_nan),
               method,
               controls.get_nonparametric_mult(),

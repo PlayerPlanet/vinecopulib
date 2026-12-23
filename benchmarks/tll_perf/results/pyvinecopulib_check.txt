@@ -1,0 +1,22 @@
+pyvinecopulib: PyPI 1.0.1 wheel vs fork branch perf/tll (vinecopulib perf/tll-v1.0.1), built with
+`uv pip install ./pyvinecopulib`, Python 3.12, i5-12600K P-cores. Student(0.6, 4) data, Bicop tll fit;
+best of 3 (1 run at n = 1e6). Times in seconds.
+
+| n | method | threads | PyPI 1.0.1 | fork | loglik (both) | npars (both) |
+|---:|---|---:|---:|---:|---:|---:|
+| 1e4 | constant | 1 | 0.0532 | 0.0141 | 2620.49901468 | 150.5584734 |
+| 1e4 | constant | 10 | 0.0530 | 0.0102 | | |
+| 1e4 | quadratic | 1 | 0.0831 | 0.0222 | 2581.20318533 | 71.75627385 |
+| 1e4 | quadratic | 10 | 0.0837 | 0.0122 | | |
+| 1e5 | constant | 1 | 1.0934 | 0.1479 | 25068.0717218 | 397.8398086 |
+| 1e5 | constant | 10 | 1.0913 | 0.1196 | | |
+| 1e5 | quadratic | 1 | 1.1948 | 0.2439 | 24986.8731498 | 119.2637816 |
+| 1e5 | quadratic | 10 | 1.1925 | 0.1415 | | |
+| 1e6 | constant | 1 | 67.05 | 4.91 | 248053.192288 | 967.6367771 |
+| 1e6 | constant | 10 | 67.56 | 5.99 | | |
+| 1e6 | quadratic | 1 | 61.48 | 6.18 | 247988.582531 | 190.6263849 |
+| 1e6 | quadratic | 10 | 61.21 | 6.77 | | |
+| vine d=10, n=1e4, tll | | 1 | 2.525 | 0.848 | 25225.987794 | |
+| vine d=10, n=1e4, tll | | 10 | 0.913 | 0.247 | 25225.987794 | |
+
+loglik and npars printed with 12 significant digits are identical between the two builds.

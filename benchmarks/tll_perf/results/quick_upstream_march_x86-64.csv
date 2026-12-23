@@ -1,0 +1,13 @@
+section,case,method,mult,grid,n,threads,seconds_median,seconds_min,reps
+fit,select,constant,1,30,1000,1,1.248761e-02,1.247938e-02,5
+fit,select,constant,1,30,1000,10,1.292317e-02,1.282340e-02,5
+fit,select,quadratic,1,30,1000,1,1.509611e-02,1.505675e-02,5
+fit,select,quadratic,1,30,1000,10,1.551033e-02,1.544577e-02,5
+fit,select,constant,1,30,10000,1,1.253399e-01,1.251515e-01,5
+fit,select,constant,1,30,10000,10,1.261217e-01,1.260835e-01,5
+fit,select,quadratic,1,30,10000,1,1.489795e-01,1.488690e-01,5
+fit,select,quadratic,1,30,10000,10,1.497787e-01,1.494932e-01,5
+fit,select,constant,1,30,100000,1,4.429525e+00,4.405913e+00,5
+fit,select,constant,1,30,100000,10,4.532539e+00,4.488258e+00,5
+fit,select,quadratic,1,30,100000,1,4.382534e+00,4.375957e+00,5
+fit,select,quadratic,1,30,100000,10,4.448697e+00,4.406996e+00,5
