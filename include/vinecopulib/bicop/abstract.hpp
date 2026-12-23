@@ -246,6 +246,9 @@ protected:
   BicopFamily family_;
   double loglik_{ NAN };
   std::vector<std::string> var_types_{ "c", "c" };
+  // thread budget for the next `fit()`; only the nonparametric fit uses it,
+  // and its result does not depend on it
+  size_t num_threads_{ 1 };
 };
 
 //! A shared pointer to an object of class AbstracBicop.

@@ -28,7 +28,8 @@ protected:
                                        const Eigen::MatrixXd& x_data,
                                        const Eigen::Matrix2d& B,
                                        const std::string& method,
-                                       const Eigen::VectorXd& weights);
+                                       const Eigen::VectorXd& weights,
+                                       size_t num_threads = 1);
 
 private:
   static Eigen::VectorXd gaussian_kernel_2d(const Eigen::MatrixXd& x);
