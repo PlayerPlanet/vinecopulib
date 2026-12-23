@@ -93,8 +93,13 @@ TllBicop::fit_local_likelihood(const Eigen::MatrixXd& x,
                                const std::string& method,
                                const Eigen::VectorXd& weights)
 {
-  size_t m = x.rows();      // number of evaluation points
-  size_t n = x_data.rows(); // number of observations
+  using Packet = Eigen::internal::packet_traits<double>::type;
+  constexpr Eigen::Index ps = Eigen::internal::packet_traits<double>::size;
+  namespace ei = Eigen::internal;
+  const Eigen::Index m = x.rows();      // number of evaluation points
+  const Eigen::Index n = x_data.rows(); // number of observations
+  const int degree = (method == "constant") ? 0 : (method == "linear" ? 1 : 2);
+  const bool weighted = weights.size() > 0;
 
   // pre-calculate inverse root of bandwidth matrix and determinant
   Eigen::Matrix2d irB = chol22(B).inverse();
@@ -103,45 +108,178 @@ TllBicop::fit_local_likelihood(const Eigen::MatrixXd& x,
   // de-correlate data by applying B^{-1/2}; the bandwidth is then the identity
   Eigen::MatrixXd z = (irB * x.transpose()).transpose();
   Eigen::MatrixXd z_data = (irB * x_data.transpose()).transpose();
+  const double* zd1 = z_data.data();
+  const double* zd2 = z_data.data() + n;
+  const double* wd = weighted ? weights.data() : nullptr;
+
+  // The product kernel at observation `d` and evaluation point `k` is
+  // `phi(zd1 - zk1) * phi(zd2 - zk2) * det_irB`, evaluated here as
+  // `C * exp(g1 + g2)` with `C = det_irB / (2 pi)` and `g = -(zd - zk)^2 / 2`.
+  // B^{-1/2} is lower triangular, so the first whitened coordinate of an
+  // evaluation point depends on its first coordinate only, and on a product
+  // grid it is shared by a whole run of evaluation points: `g1` is computed
+  // once per run and reused, so there is one exponential per observation and
+  // evaluation point instead of two. The kernel sum and the (weighted) first
+  // and second moments are then accumulated in one fused pass over the data,
+  // without any n-sized temporaries.
+  //
+  // Kernels below `C exp(-700)` (about 1e-304 C) are taken as exactly zero:
+  // the reference implementation computes them as products of subnormal
+  // numbers, which are both meaningless and very slow; dropping them moves a
+  // kernel sum by less than n * 1e-304 C in absolute terms.
+  //
+  // Otherwise the same estimator as the reference implementation
+  // (`dnorm(zz).rowwise().prod() * det_irB [* w]`, then means and moments);
+  // only the rounding of the individual terms and the order in which the n
+  // terms are summed (packet-wise partial sums) differ.
+  std::vector<Eigen::Index> run_start;
+  for (Eigen::Index k = 0; k < m; ++k) {
+    if ((k == 0) || !(z(k, 0) == z(k - 1, 0))) {
+      run_start.push_back(k);
+    }
+  }
+  run_start.push_back(m);
+
+  static constexpr double inv_2pi = 0.15915494309189533577;
+  const double kc = inv_2pi * det_irB;
+  const double cutoff = -700.0;
 
   Eigen::MatrixXd res(m, 2);
-  Eigen::VectorXd kernels(n);
-  Eigen::Vector2d mu = Eigen::Vector2d::Zero();
-  Eigen::Matrix2d S = Eigen::Matrix2d::Identity();
-  Eigen::MatrixXd zz(n, 2);
-  for (size_t k = 0; k < m; ++k) {
-    zz = z_data.rowwise() - z.row(k);
-    kernels = gaussian_kernel_2d(zz) * det_irB;
-    if (weights.size() > 0)
-      kernels = kernels.cwiseProduct(weights);
-    double f0 = kernels.mean();
-    res(k, 0) = f0;
-    if (method != "constant") {
-      mu = zz.transpose() * kernels / kernels.sum();
-      if (method == "quadratic") {
-        zz.rowwise() -= mu.transpose();
-        S = zz.transpose() * (zz.array().colwise() * kernels.array()).matrix() /
-            kernels.sum();
-      }
-      double factor =
-        std::exp(-0.5 * double(mu.transpose() * S.inverse() * mu)) /
-        std::sqrt(S.determinant());
-      if (!(std::isfinite)(factor)) {
-        // the local covariance can be singular or not positive definite when
-        // the true value is equal or close to zero
-        factor = 0.0;
-      }
-      res(k, 0) *= factor;
+  auto fit_run = [&](size_t r) {
+    // per-task buffers: the first exponent of every observation, and the
+    // kernel values for the second (centered) pass of the quadratic fit
+    Eigen::VectorXd g1(n), kern((degree == 2) ? n : 0);
+    const Eigen::Index k_begin = run_start[r];
+    const Eigen::Index k_end = run_start[r + 1];
+    const double zk1 = z(k_begin, 0);
+    for (Eigen::Index d = 0; d < n; ++d) {
+      const double e = zd1[d] - zk1;
+      g1(d) = -0.5 * (e * e);
     }
-    if (weights.size() > 0) {
-      // average weight in neighborhood of evaluation point (essentially a
-      // kernel regression estimate);
-      // kernels have already been multiplied with weights above
-      double w = kernels.sum() / kernels.cwiseQuotient(weights).sum();
-      res(k, 1) = calculate_infl(n, f0, mu, S, det_irB, method, w);
-    } else {
-      res(k, 1) = calculate_infl(n, f0, mu, S, det_irB, method, 1.0);
+
+    for (Eigen::Index k = k_begin; k < k_end; ++k) {
+      const double zk2 = z(k, 1);
+      // kernel sum; first moments (whitened offsets times kernel); and, for
+      // weighted data, the sum of the weighted kernels divided by the weights
+      double s0 = 0.0, s1 = 0.0, s2 = 0.0, sq = 0.0;
+      {
+        const Packet half = ei::pset1<Packet>(-0.5);
+        const Packet pc = ei::pset1<Packet>(kc);
+        const Packet pcut = ei::pset1<Packet>(cutoff);
+        const Packet pz1 = ei::pset1<Packet>(zk1);
+        const Packet pz2 = ei::pset1<Packet>(zk2);
+        Packet a0 = ei::pset1<Packet>(0.0), a1 = a0, a2 = a0, aq = a0;
+        Eigen::Index d = 0;
+        for (; d + ps <= n; d += ps) {
+          const Packet e2 = ei::psub(ei::ploadu<Packet>(zd2 + d), pz2);
+          const Packet t = ei::padd(ei::ploadu<Packet>(g1.data() + d),
+                                    ei::pmul(half, ei::pmul(e2, e2)));
+          Packet kv = ei::pand(ei::pcmp_le(pcut, t),
+                               ei::pmul(pc, ei::pexp(ei::pmax(t, pcut))));
+          if (weighted) {
+            const Packet wv = ei::ploadu<Packet>(wd + d);
+            kv = ei::pmul(kv, wv);
+            aq = ei::padd(aq, ei::pdiv(kv, wv));
+          }
+          a0 = ei::padd(a0, kv);
+          if (degree > 0) {
+            const Packet e1 = ei::psub(ei::ploadu<Packet>(zd1 + d), pz1);
+            a1 = ei::padd(a1, ei::pmul(e1, kv));
+            a2 = ei::padd(a2, ei::pmul(e2, kv));
+          }
+          if (degree == 2) {
+            ei::pstoreu(kern.data() + d, kv);
+          }
+        }
+        s0 = ei::predux(a0);
+        s1 = ei::predux(a1);
+        s2 = ei::predux(a2);
+        sq = ei::predux(aq);
+        for (; d < n; ++d) {
+          const double e2 = zd2[d] - zk2;
+          const double t = g1(d) + (-0.5 * (e2 * e2));
+          double kv = (t < cutoff) ? 0.0 : kc * std::exp(t);
+          if (weighted) {
+            kv *= wd[d];
+            sq += kv / wd[d];
+          }
+          s0 += kv;
+          if (degree > 0) {
+            s1 += (zd1[d] - zk1) * kv;
+            s2 += e2 * kv;
+          }
+          if (degree == 2) {
+            kern(d) = kv;
+          }
+        }
+      }
+
+      const double f0 = s0 / static_cast<double>(n);
+      Eigen::Vector2d mu = Eigen::Vector2d::Zero();
+      Eigen::Matrix2d S = Eigen::Matrix2d::Identity();
+      res(k, 0) = f0;
+      if (degree > 0) {
+        mu(0) = s1 / s0;
+        mu(1) = s2 / s0;
+        if (degree == 2) {
+          // centered second moments, in a second pass for accuracy
+          const Packet pz1 = ei::pset1<Packet>(zk1);
+          const Packet pz2 = ei::pset1<Packet>(zk2);
+          const Packet m1 = ei::pset1<Packet>(mu(0));
+          const Packet m2 = ei::pset1<Packet>(mu(1));
+          Packet a11 = ei::pset1<Packet>(0.0), a12 = a11, a22 = a11;
+          Eigen::Index d = 0;
+          for (; d + ps <= n; d += ps) {
+            const Packet kv = ei::ploadu<Packet>(kern.data() + d);
+            const Packet c1 =
+              ei::psub(ei::psub(ei::ploadu<Packet>(zd1 + d), pz1), m1);
+            const Packet c2 =
+              ei::psub(ei::psub(ei::ploadu<Packet>(zd2 + d), pz2), m2);
+            const Packet k1 = ei::pmul(c1, kv);
+            a11 = ei::padd(a11, ei::pmul(c1, k1));
+            a12 = ei::padd(a12, ei::pmul(c2, k1));
+            a22 = ei::padd(a22, ei::pmul(c2, ei::pmul(c2, kv)));
+          }
+          double s11 = ei::predux(a11), s12 = ei::predux(a12),
+                 s22 = ei::predux(a22);
+          for (; d < n; ++d) {
+            const double c1 = (zd1[d] - zk1) - mu(0);
+            const double c2 = (zd2[d] - zk2) - mu(1);
+            s11 += c1 * (c1 * kern(d));
+            s12 += c2 * (c1 * kern(d));
+            s22 += c2 * (c2 * kern(d));
+          }
+          S(0, 0) = s11 / s0;
+          S(0, 1) = s12 / s0;
+          S(1, 0) = S(0, 1);
+          S(1, 1) = s22 / s0;
+        }
+        double factor =
+          std::exp(-0.5 * double(mu.transpose() * S.inverse() * mu)) /
+          std::sqrt(S.determinant());
+        if (!(std::isfinite)(factor)) {
+          // the local covariance can be singular or not positive definite when
+          // the true value is equal or close to zero
+          factor = 0.0;
+        }
+        res(k, 0) *= factor;
+      }
+      if (weighted) {
+        // average weight in neighborhood of evaluation point (essentially a
+        // kernel regression estimate); `sq` sums the weighted kernels divided
+        // by their weights, as the reference implementation does
+        double w = s0 / sq;
+        res(k, 1) =
+          calculate_infl(static_cast<size_t>(n), f0, mu, S, det_irB, method, w);
+      } else {
+        res(k, 1) = calculate_infl(
+          static_cast<size_t>(n), f0, mu, S, det_irB, method, 1.0);
+      }
     }
+  };
+
+  for (size_t r = 0; r + 1 < run_start.size(); ++r) {
+    fit_run(r);
   }
 
   if (weights.size() > 0) {
