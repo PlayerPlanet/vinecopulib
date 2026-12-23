@@ -9,6 +9,7 @@
 #include <numeric>
 #include <vinecopulib/bicop/family.hpp>
 #include <vinecopulib/misc/tools_interpolation.hpp>
+#include <vinecopulib/misc/tools_kernel.hpp>
 #include <vinecopulib/misc/tools_stats.hpp>
 #include <vinecopulib/misc/tools_stl.hpp>
 #include <vinecopulib/misc/tools_thread.hpp>
@@ -150,7 +151,6 @@ TllBicop::fit_local_likelihood(const Eigen::MatrixXd& x,
   // terms are summed differ.
   static constexpr double inv_2pi = 0.15915494309189533577;
   const double kc = inv_2pi * det_irB;
-  const double cutoff = -700.0;
   const double radius = std::sqrt(160.0);
   const double tail_term = kc * std::exp(-80.0);
   const double tau = std::ldexp(1.0, -56);
@@ -205,7 +205,7 @@ TllBicop::fit_local_likelihood(const Eigen::MatrixXd& x,
   }
   run_start.push_back(m);
 
-  using Ranges = std::vector<std::pair<Eigen::Index, Eigen::Index>>;
+  using Ranges = tools_kernel::Ranges;
   Eigen::MatrixXd res(m, 2);
   auto fit_run = [&](size_t r) {
     // per-task buffers: the first exponent of every observation, the kernel
@@ -251,58 +251,14 @@ TllBicop::fit_local_likelihood(const Eigen::MatrixXd& x,
       // weighted data, the sum of the weighted kernels divided by the weights
       double s0 = 0.0, s1 = 0.0, s2 = 0.0, sq = 0.0;
       auto first_pass = [&](const Ranges& rg) {
-        const Packet half = ei::pset1<Packet>(-0.5);
-        const Packet pc = ei::pset1<Packet>(kc);
-        const Packet pcut = ei::pset1<Packet>(cutoff);
-        const Packet pz1 = ei::pset1<Packet>(zk1);
-        const Packet pz2 = ei::pset1<Packet>(zk2);
-        Packet a0 = ei::pset1<Packet>(0.0), a1 = a0, a2 = a0, aq = a0;
-        double t0 = 0.0, t1 = 0.0, t2 = 0.0, tq = 0.0;
-        for (const auto& range : rg) {
-          Eigen::Index d = range.first;
-          for (; d + ps <= range.second; d += ps) {
-            const Packet e2 = ei::psub(ei::ploadu<Packet>(zd2 + d), pz2);
-            const Packet t = ei::padd(ei::ploadu<Packet>(g1.data() + d),
-                                      ei::pmul(half, ei::pmul(e2, e2)));
-            Packet kv = ei::pand(ei::pcmp_le(pcut, t),
-                                 ei::pmul(pc, ei::pexp(ei::pmax(t, pcut))));
-            if (weighted) {
-              const Packet wv = ei::ploadu<Packet>(wd + d);
-              kv = ei::pmul(kv, wv);
-              aq = ei::padd(aq, ei::pdiv(kv, wv));
-            }
-            a0 = ei::padd(a0, kv);
-            if (degree > 0) {
-              const Packet e1 = ei::psub(ei::ploadu<Packet>(zd1 + d), pz1);
-              a1 = ei::padd(a1, ei::pmul(e1, kv));
-              a2 = ei::padd(a2, ei::pmul(e2, kv));
-            }
-            if (degree == 2) {
-              ei::pstoreu(kern.data() + d, kv);
-            }
-          }
-          for (; d < range.second; ++d) {
-            const double e2 = zd2[d] - zk2;
-            const double t = g1(d) + (-0.5 * (e2 * e2));
-            double kv = (t < cutoff) ? 0.0 : kc * std::exp(t);
-            if (weighted) {
-              kv *= wd[d];
-              tq += kv / wd[d];
-            }
-            t0 += kv;
-            if (degree > 0) {
-              t1 += (zd1[d] - zk1) * kv;
-              t2 += e2 * kv;
-            }
-            if (degree == 2) {
-              kern(d) = kv;
-            }
-          }
-        }
-        s0 = ei::predux(a0) + t0;
-        s1 = ei::predux(a1) + t1;
-        s2 = ei::predux(a2) + t2;
-        sq = ei::predux(aq) + tq;
+        const tools_kernel::Pass pass{ g1.data(), zd1,    zd2,    wd,
+                                     zk1,       zk2,    kc,     degree,
+                                     kern.data() };
+        const tools_kernel::Sums sums = tools_kernel::first_pass(pass, rg);
+        s0 = sums.s0;
+        s1 = sums.s1;
+        s2 = sums.s2;
+        sq = sums.sq;
       };
       first_pass(ranges);
       const Ranges* used = &ranges;
