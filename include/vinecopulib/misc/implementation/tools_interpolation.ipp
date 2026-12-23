@@ -67,6 +67,9 @@ InterpolationGrid::update_cached_integrals()
   values_t_ = values_.transpose();
   cumulative_lines(values_, row_cum_int_);
   cumulative_lines(values_t_, col_cum_int_);
+  // total mass of each row and column, `weights_.dot(line)`
+  row_tot_ = values_ * weights_;
+  col_tot_ = values_t_ * weights_;
 }
 
 //! @brief Cumulative integrals of every row of `v` along its columns,
@@ -467,63 +470,101 @@ InterpolationGrid::cell_weights(double g0, double g1, double a, double b)
   return { len - upper, upper };
 }
 
+//! the cumulative integrals and totals of the grid lines that `cond_var`
+//! holds fixed: rows for `cond_var == 1`, columns for `cond_var == 2`
+inline InterpolationGrid::CondTables
+InterpolationGrid::cond_tables(size_t cond_var) const
+{
+  return (cond_var == 1) ? CondTables{ values_, row_cum_int_, row_tot_ }
+                         : CondTables{ values_t_, col_cum_int_, col_tot_ };
+}
+
+//! conditional cdf of the free coordinate at `upr`, given `u_cond`
+//!
+//! @details The grid line at `u_cond` interpolates linearly between the two
+//! grid lines bracketing it, so its integral over `[0, upr]` and its total are
+//! the same combinations of the two lines' integrals, which are cached. This is
+//! O(1) per point instead of a walk over the whole line; it is the same
+//! quantity as `cond_interval_mass(u_cond, 0, upr, cond_var)` up to rounding.
+inline double
+InterpolationGrid::cond_cdf(double u_cond, double upr, size_t cond_var) const
+{
+  const CondLine line = cond_line(u_cond, cond_var);
+  const CondTables t = cond_tables(cond_var);
+  const ptrdiff_t i = line.cell;
+  const double b = std::min(std::max(upr, 0.0), 1.0);
+  const ptrdiff_t j = find_cell(b);
+  const double mass = (line_integral(t.v, t.cum, i, j, b) * line.x2x +
+                       line_integral(t.v, t.cum, i + 1, j, b) * line.xx1) /
+                      line.x2x1;
+  const double total =
+    (t.tot(i) * line.x2x + t.tot(i + 1) * line.xx1) / line.x2x1;
+  return mass / std::max(total, 1e-20);
+}
+
 //! inverts `integrate_1d` in its second argument: the conditional cdf is
 //! piecewise quadratic and nondecreasing, so the quantile has a closed form
 //! within the bracketing cell. Where the density vanishes the cdf is flat and
 //! the inverse is not unique; the smallest quantile is returned.
+//!
+//! @details The cumulative integral of the grid line at `u_cond` at each knot
+//! is the same linear combination of the cached cumulative integrals of the
+//! two bracketing grid lines (see `cond_cdf()`); it is nondecreasing, so the
+//! bracketing cell is found by bisection, in O(log m) instead of O(m).
 inline double
-InterpolationGrid::cond_quantile(double u_cond,
-                                 double p,
-                                 size_t cond_var,
-                                 Eigen::VectorXd& knots) const
+InterpolationGrid::cond_quantile(double u_cond, double p, size_t cond_var) const
 {
   const ptrdiff_t m = grid_points_.size();
-
-  // the grid line is walked twice below, so interpolate it once into the
-  // caller's buffer
   const CondLine line = cond_line(u_cond, cond_var);
-  for (ptrdiff_t j = 0; j < m; ++j) {
-    knots(j) = cond_knot(line, j);
-  }
+  const CondTables t = cond_tables(cond_var);
+  const ptrdiff_t i = line.cell;
+  const auto cum_at = [&](ptrdiff_t j) {
+    return (t.cum(i, j) * line.x2x + t.cum(i + 1, j) * line.xx1) / line.x2x1;
+  };
 
   // total mass (normalization of the conditional cdf)
-  const double int1 = weights_.dot(knots);
+  const double int1 =
+    (t.tot(i) * line.x2x + t.tot(i + 1) * line.xx1) / line.x2x1;
   const double target =
     std::min(std::max(p, 1e-10), 1 - 1e-10) * std::max(int1, 1e-20);
 
-  // locate the bracketing cell and solve the quadratic within it
-  double cum = 0.0;
-  double v_k = knots(0);
-  for (ptrdiff_t k = 0; k < m - 1; ++k) {
-    const double v_k1 = knots(k + 1);
-    const double g_k = grid_points_(k);
-    const double dg = grid_points_(k + 1) - g_k;
-    const double cell = (v_k1 + v_k) * dg / 2.0;
-    if ((cum + cell >= target) || (k == m - 2)) {
-      // target = cum + v_k s + (v_k1 - v_k) / (2 dg) s^2 with s in [0, dg];
-      // stable quadratic root (b > 0 always holds, -c >= 0 within the cell)
-      const double a = (v_k1 - v_k) / (2.0 * dg);
-      const double b = v_k;
-      const double c = cum - target;
-      const double disc = std::max(b * b - 4.0 * a * c, 0.0);
-      const double denom = b + std::sqrt(disc);
-      double s;
-      if (denom <= 0.0) {
-        // the cell carries no mass: the cdf is flat across it, so every point
-        // in it is a quantile and the left endpoint is the smallest
-        s = 0.0;
-      } else if (std::fabs(a) < 1e-300) {
-        s = -c / b;
-      } else {
-        s = 2.0 * (-c) / denom;
-      }
-      s = std::min(std::max(s, 0.0), dg);
-      return g_k + s;
+  // the first cell whose upper end reaches the target; the last cell catches
+  // a target above the line's (rounded) total
+  ptrdiff_t lo = 0, hi = m - 2;
+  while (lo < hi) {
+    const ptrdiff_t mid = (lo + hi) / 2;
+    if (cum_at(mid + 1) >= target) {
+      hi = mid;
+    } else {
+      lo = mid + 1;
     }
-    cum += cell;
-    v_k = v_k1;
   }
-  return 1.0; // unreachable: the last cell always catches the target
+  const ptrdiff_t k = lo;
+  const double cum = cum_at(k);
+  const double v_k = cond_knot(line, k);
+  const double v_k1 = cond_knot(line, k + 1);
+  const double g_k = grid_points_(k);
+  const double dg = grid_points_(k + 1) - g_k;
+
+  // target = cum + v_k s + (v_k1 - v_k) / (2 dg) s^2 with s in [0, dg];
+  // stable quadratic root (b > 0 always holds, -c >= 0 within the cell)
+  const double a = (v_k1 - v_k) / (2.0 * dg);
+  const double b = v_k;
+  const double c = cum - target;
+  const double disc = std::max(b * b - 4.0 * a * c, 0.0);
+  const double denom = b + std::sqrt(disc);
+  double s;
+  if (denom <= 0.0) {
+    // the cell carries no mass: the cdf is flat across it, so every point
+    // in it is a quantile and the left endpoint is the smallest
+    s = 0.0;
+  } else if (std::fabs(a) < 1e-300) {
+    s = -c / b;
+  } else {
+    s = 2.0 * (-c) / denom;
+  }
+  s = std::min(std::max(s, 0.0), dg);
+  return g_k + s;
 }
 
 //! Integrate the grid along one axis
@@ -536,8 +577,8 @@ InterpolationGrid::integrate_1d(const tools_eigen::ConstMatRef& u,
                                 size_t cond_var)
 {
   auto f = [this, cond_var](double u1, double u2) {
-    const double p = (cond_var == 1) ? cond_interval_mass(u1, 0.0, u2, 1)
-                                     : cond_interval_mass(u2, 0.0, u1, 2);
+    const double p =
+      (cond_var == 1) ? cond_cdf(u1, u2, 1) : cond_cdf(u2, u1, 2);
     // clipped here rather than in `cond_interval_mass`, which is a mass
     return std::min(std::max(p, 1e-10), 1 - 1e-10);
   };
@@ -555,10 +596,9 @@ inline Eigen::VectorXd
 InterpolationGrid::inverse_integrate_1d(const tools_eigen::ConstMatRef& u,
                                         size_t cond_var)
 {
-  Eigen::VectorXd knots(grid_points_.size());
-  auto f = [this, cond_var, &knots](double u1, double u2) {
-    return (cond_var == 1) ? cond_quantile(u1, u2, 1, knots)
-                           : cond_quantile(u2, u1, 2, knots);
+  auto f = [this, cond_var](double u1, double u2) {
+    return (cond_var == 1) ? cond_quantile(u1, u2, 1)
+                           : cond_quantile(u2, u1, 2);
   };
 
   return tools_eigen::binaryExpr_or_nan(u, f);
