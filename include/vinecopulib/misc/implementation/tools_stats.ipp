@@ -10,7 +10,6 @@
 #include <limits>
 #include <memory>
 #include <numeric>
-#include <unsupported/Eigen/FFT>
 #include <vinecopulib/misc/tools_stats_ghalton.hpp>
 #include <vinecopulib/misc/tools_stats_sobol.hpp>
 #include <vinecopulib/misc/tools_stl.hpp>
@@ -431,55 +430,46 @@ find_latent_sample(const Eigen::MatrixXd& u, double b, size_t niter)
   return latent;
 }
 
-// Utility function to compute the next power of 2.
-inline size_t
-next_power_of_two(size_t n)
-{
-  size_t power = 1;
-  while (power < n) {
-    power *= 2;
-  }
-  return power;
-}
-
-//! reusable state for the FFT window smoother: the plan, the window
-//! transform, and the scratch buffers only depend on (fftSize, wl), which is
-//! constant across all `win` calls of one `ace` run
+//! reusable scratch buffers of the window smoother (the prefix sums and their
+//! compensation terms), shared by all `win` calls of one `ace` run
 struct SmoothingWorkspace
 {
-  Eigen::FFT<double> fft;
-  Eigen::VectorXd xx;
-  Eigen::VectorXcd win_fft, tmp1, tmp2;
-  size_t fft_size{ 0 };
-  size_t wl{ 0 };
+  Eigen::VectorXd xx, comp;
 };
 
 //! window smoother
 inline Eigen::VectorXd
 win(const Eigen::VectorXd& x, size_t wl, SmoothingWorkspace& ws)
 {
-  size_t n = x.size();
-  // pad length to powers of 2 to force FFT to use its fastest algorithm
-  size_t fftSize = next_power_of_two(n + 2 * wl);
-
-  if ((ws.fft_size != fftSize) || (ws.wl != wl)) {
-    // the conjugated window transform is constant; compute it once
-    Eigen::VectorXd yy = Eigen::VectorXd::Zero(fftSize);
-    yy.head(2 * wl + 1) = Eigen::VectorXd::Ones(2 * wl + 1);
-    Eigen::VectorXcd tmp = ws.fft.fwd(yy);
-    ws.win_fft = tmp.conjugate();
-    ws.xx = Eigen::VectorXd::Zero(fftSize);
-    ws.fft_size = fftSize;
-    ws.wl = wl;
+  // The smoother is a centered moving sum over `2 wl + 1` neighbors, zero
+  // outside the data. It used to be computed as an FFT convolution of the
+  // zero-padded data with a box; the same sums are taken here directly from
+  // compensated (two-sum) prefix sums, in O(n) instead of O(N log N) with
+  // N = 2^ceil(log2(n + 2 wl)). Each window sum is accurate to a few units in
+  // the last place, which is at least as accurate as the FFT (whose error
+  // scales with the norm of the whole vector).
+  const ptrdiff_t n = x.size();
+  const ptrdiff_t w = static_cast<ptrdiff_t>(wl);
+  ws.xx.resize(n + 1);   // prefix sums, leading part
+  ws.comp.resize(n + 1); // prefix sums, compensation
+  double s = 0.0, c = 0.0;
+  ws.xx(0) = 0.0;
+  ws.comp(0) = 0.0;
+  for (ptrdiff_t i = 0; i < n; ++i) {
+    // Neumaier's variant of Kahan summation
+    const double v = x(i);
+    const double t = s + v;
+    c += (std::fabs(s) >= std::fabs(v)) ? ((s - t) + v) : ((v - t) + s);
+    s = t;
+    ws.xx(i + 1) = s;
+    ws.comp(i + 1) = c;
   }
-
-  ws.xx.setZero();
-  ws.xx.segment(2 * wl, n) = x;
-  ws.fft.fwd(ws.tmp1, ws.xx);
-  ws.tmp1 = ws.tmp1.cwiseProduct(ws.win_fft);
-  ws.fft.inv(ws.tmp2, ws.tmp1);
-
-  Eigen::VectorXd result = ws.tmp2.real().segment(wl, n);
+  Eigen::VectorXd result(n);
+  for (ptrdiff_t i = 0; i < n; ++i) {
+    const ptrdiff_t lo = std::max<ptrdiff_t>(i - w, 0);
+    const ptrdiff_t hi = std::min<ptrdiff_t>(i + w + 1, n);
+    result(i) = (ws.xx(hi) - ws.xx(lo)) + (ws.comp(hi) - ws.comp(lo));
+  }
   result /= 2.0 * static_cast<double>(wl) + 1.0;
   result.head(wl).setConstant(result(wl));
   result.tail(wl).setConstant(result(n - wl - 1));
