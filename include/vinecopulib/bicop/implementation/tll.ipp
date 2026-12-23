@@ -4,6 +4,8 @@
 // the MIT license. For a copy, see the LICENSE file in the root directory of
 // vinecopulib or https://vinecopulib.github.io/vinecopulib/.
 
+#include <algorithm>
+#include <cmath>
 #include <numeric>
 #include <vinecopulib/bicop/family.hpp>
 #include <vinecopulib/misc/tools_interpolation.hpp>
@@ -113,9 +115,6 @@ TllBicop::fit_local_likelihood(const Eigen::MatrixXd& x,
   // de-correlate data by applying B^{-1/2}; the bandwidth is then the identity
   Eigen::MatrixXd z = (irB * x.transpose()).transpose();
   Eigen::MatrixXd z_data = (irB * x_data.transpose()).transpose();
-  const double* zd1 = z_data.data();
-  const double* zd2 = z_data.data() + n;
-  const double* wd = weighted ? weights.data() : nullptr;
 
   // The product kernel at observation `d` and evaluation point `k` is
   // `phi(zd1 - zk1) * phi(zd2 - zk2) * det_irB`, evaluated here as
@@ -133,10 +132,71 @@ TllBicop::fit_local_likelihood(const Eigen::MatrixXd& x,
   // numbers, which are both meaningless and very slow; dropping them moves a
   // kernel sum by less than n * 1e-304 C in absolute terms.
   //
+  // Far observations are skipped when that provably cannot matter: the data
+  // are sorted into blocks of consecutive first coordinates, each block sorted
+  // by its second coordinate, so that the observations within `R` of an
+  // evaluation point in both whitened coordinates are a few contiguous ranges.
+  // Every observation left out lies at a distance larger than `R`, so each of
+  // its terms (kernel, kernel times offset, kernel times squared centered
+  // offset) is at most `C exp(-R^2 / 2) (R + |mu| + 1)^2`. With `R^2 = 160`
+  // the sum of all of them is checked to be below `2^-56` (a quarter of the
+  // rounding unit) times the kernel sum that was computed, so the moments
+  // move by less than their own rounding error; at an evaluation point where
+  // that check fails (one far away from all data), all observations are used.
+  //
   // Otherwise the same estimator as the reference implementation
   // (`dnorm(zz).rowwise().prod() * det_irB [* w]`, then means and moments);
   // only the rounding of the individual terms and the order in which the n
-  // terms are summed (packet-wise partial sums) differ.
+  // terms are summed differ.
+  static constexpr double inv_2pi = 0.15915494309189533577;
+  const double kc = inv_2pi * det_irB;
+  const double cutoff = -700.0;
+  const double radius = std::sqrt(160.0);
+  const double tail_term = kc * std::exp(-80.0);
+  const double tau = std::ldexp(1.0, -56);
+
+  // sort the observations by their first coordinate, cut them into blocks,
+  // and sort each block by the second coordinate
+  std::vector<Eigen::Index> order(static_cast<size_t>(n));
+  std::iota(order.begin(), order.end(), 0);
+  std::sort(order.begin(), order.end(), [&](Eigen::Index a, Eigen::Index b) {
+    return z_data(a, 0) < z_data(b, 0);
+  });
+  const Eigen::Index block_size = std::min<Eigen::Index>(
+    std::max<Eigen::Index>(
+      static_cast<Eigen::Index>(4.0 * std::sqrt(static_cast<double>(n))), 64),
+    4096);
+  std::vector<Eigen::Index> block_start;
+  for (Eigen::Index b = 0; b < n; b += block_size) {
+    block_start.push_back(b);
+  }
+  block_start.push_back(n);
+  const size_t n_blocks = block_start.size() - 1;
+  std::vector<double> block_lo(n_blocks), block_hi(n_blocks);
+  for (size_t b = 0; b < n_blocks; ++b) {
+    // range of first coordinates, before the block is re-sorted
+    block_lo[b] = z_data(order[block_start[b]], 0);
+    block_hi[b] = z_data(order[block_start[b + 1] - 1], 0);
+    std::sort(order.begin() + block_start[b],
+              order.begin() + block_start[b + 1],
+              [&](Eigen::Index a, Eigen::Index c) {
+                return z_data(a, 1) < z_data(c, 1);
+              });
+  }
+  Eigen::VectorXd zs1(n), zs2(n), ws(weighted ? n : 0);
+  double w_max = 1.0;
+  for (Eigen::Index d = 0; d < n; ++d) {
+    zs1(d) = z_data(order[d], 0);
+    zs2(d) = z_data(order[d], 1);
+    if (weighted) {
+      ws(d) = weights(order[d]);
+      w_max = std::max(w_max, std::fabs(ws(d)));
+    }
+  }
+  const double* zd1 = zs1.data();
+  const double* zd2 = zs2.data();
+  const double* wd = weighted ? ws.data() : nullptr;
+
   std::vector<Eigen::Index> run_start;
   for (Eigen::Index k = 0; k < m; ++k) {
     if ((k == 0) || !(z(k, 0) == z(k - 1, 0))) {
@@ -145,15 +205,15 @@ TllBicop::fit_local_likelihood(const Eigen::MatrixXd& x,
   }
   run_start.push_back(m);
 
-  static constexpr double inv_2pi = 0.15915494309189533577;
-  const double kc = inv_2pi * det_irB;
-  const double cutoff = -700.0;
-
+  using Ranges = std::vector<std::pair<Eigen::Index, Eigen::Index>>;
   Eigen::MatrixXd res(m, 2);
   auto fit_run = [&](size_t r) {
-    // per-task buffers: the first exponent of every observation, and the
-    // kernel values for the second (centered) pass of the quadratic fit
+    // per-task buffers: the first exponent of every observation, the kernel
+    // values for the second (centered) pass of the quadratic fit, and the
+    // ranges of observations used at an evaluation point
     Eigen::VectorXd g1(n), kern((degree == 2) ? n : 0);
+    Ranges ranges, all;
+    all.emplace_back(0, n);
     const Eigen::Index k_begin = run_start[r];
     const Eigen::Index k_end = run_start[r + 1];
     const double zk1 = z(k_begin, 0);
@@ -161,61 +221,104 @@ TllBicop::fit_local_likelihood(const Eigen::MatrixXd& x,
       const double e = zd1[d] - zk1;
       g1(d) = -0.5 * (e * e);
     }
+    // the blocks whose first coordinates reach within `radius` of `zk1`
+    size_t b_begin = 0, b_end = n_blocks;
+    while ((b_begin < n_blocks) && (block_hi[b_begin] < zk1 - radius)) {
+      ++b_begin;
+    }
+    while ((b_end > b_begin) && (block_lo[b_end - 1] > zk1 + radius)) {
+      --b_end;
+    }
 
     for (Eigen::Index k = k_begin; k < k_end; ++k) {
       const double zk2 = z(k, 1);
+      ranges.clear();
+      Eigen::Index n_used = 0;
+      for (size_t b = b_begin; b < b_end; ++b) {
+        const double* first = zd2 + block_start[b];
+        const double* last = zd2 + block_start[b + 1];
+        const Eigen::Index lo =
+          std::lower_bound(first, last, zk2 - radius) - zd2;
+        const Eigen::Index hi =
+          std::upper_bound(first, last, zk2 + radius) - zd2;
+        if (hi > lo) {
+          ranges.emplace_back(lo, hi);
+          n_used += hi - lo;
+        }
+      }
+
       // kernel sum; first moments (whitened offsets times kernel); and, for
       // weighted data, the sum of the weighted kernels divided by the weights
       double s0 = 0.0, s1 = 0.0, s2 = 0.0, sq = 0.0;
-      {
+      auto first_pass = [&](const Ranges& rg) {
         const Packet half = ei::pset1<Packet>(-0.5);
         const Packet pc = ei::pset1<Packet>(kc);
         const Packet pcut = ei::pset1<Packet>(cutoff);
         const Packet pz1 = ei::pset1<Packet>(zk1);
         const Packet pz2 = ei::pset1<Packet>(zk2);
         Packet a0 = ei::pset1<Packet>(0.0), a1 = a0, a2 = a0, aq = a0;
-        Eigen::Index d = 0;
-        for (; d + ps <= n; d += ps) {
-          const Packet e2 = ei::psub(ei::ploadu<Packet>(zd2 + d), pz2);
-          const Packet t = ei::padd(ei::ploadu<Packet>(g1.data() + d),
-                                    ei::pmul(half, ei::pmul(e2, e2)));
-          Packet kv = ei::pand(ei::pcmp_le(pcut, t),
-                               ei::pmul(pc, ei::pexp(ei::pmax(t, pcut))));
-          if (weighted) {
-            const Packet wv = ei::ploadu<Packet>(wd + d);
-            kv = ei::pmul(kv, wv);
-            aq = ei::padd(aq, ei::pdiv(kv, wv));
+        double t0 = 0.0, t1 = 0.0, t2 = 0.0, tq = 0.0;
+        for (const auto& range : rg) {
+          Eigen::Index d = range.first;
+          for (; d + ps <= range.second; d += ps) {
+            const Packet e2 = ei::psub(ei::ploadu<Packet>(zd2 + d), pz2);
+            const Packet t = ei::padd(ei::ploadu<Packet>(g1.data() + d),
+                                      ei::pmul(half, ei::pmul(e2, e2)));
+            Packet kv = ei::pand(ei::pcmp_le(pcut, t),
+                                 ei::pmul(pc, ei::pexp(ei::pmax(t, pcut))));
+            if (weighted) {
+              const Packet wv = ei::ploadu<Packet>(wd + d);
+              kv = ei::pmul(kv, wv);
+              aq = ei::padd(aq, ei::pdiv(kv, wv));
+            }
+            a0 = ei::padd(a0, kv);
+            if (degree > 0) {
+              const Packet e1 = ei::psub(ei::ploadu<Packet>(zd1 + d), pz1);
+              a1 = ei::padd(a1, ei::pmul(e1, kv));
+              a2 = ei::padd(a2, ei::pmul(e2, kv));
+            }
+            if (degree == 2) {
+              ei::pstoreu(kern.data() + d, kv);
+            }
           }
-          a0 = ei::padd(a0, kv);
-          if (degree > 0) {
-            const Packet e1 = ei::psub(ei::ploadu<Packet>(zd1 + d), pz1);
-            a1 = ei::padd(a1, ei::pmul(e1, kv));
-            a2 = ei::padd(a2, ei::pmul(e2, kv));
-          }
-          if (degree == 2) {
-            ei::pstoreu(kern.data() + d, kv);
+          for (; d < range.second; ++d) {
+            const double e2 = zd2[d] - zk2;
+            const double t = g1(d) + (-0.5 * (e2 * e2));
+            double kv = (t < cutoff) ? 0.0 : kc * std::exp(t);
+            if (weighted) {
+              kv *= wd[d];
+              tq += kv / wd[d];
+            }
+            t0 += kv;
+            if (degree > 0) {
+              t1 += (zd1[d] - zk1) * kv;
+              t2 += e2 * kv;
+            }
+            if (degree == 2) {
+              kern(d) = kv;
+            }
           }
         }
-        s0 = ei::predux(a0);
-        s1 = ei::predux(a1);
-        s2 = ei::predux(a2);
-        sq = ei::predux(aq);
-        for (; d < n; ++d) {
-          const double e2 = zd2[d] - zk2;
-          const double t = g1(d) + (-0.5 * (e2 * e2));
-          double kv = (t < cutoff) ? 0.0 : kc * std::exp(t);
-          if (weighted) {
-            kv *= wd[d];
-            sq += kv / wd[d];
-          }
-          s0 += kv;
-          if (degree > 0) {
-            s1 += (zd1[d] - zk1) * kv;
-            s2 += e2 * kv;
-          }
-          if (degree == 2) {
-            kern(d) = kv;
-          }
+        s0 = ei::predux(a0) + t0;
+        s1 = ei::predux(a1) + t1;
+        s2 = ei::predux(a2) + t2;
+        sq = ei::predux(aq) + tq;
+      };
+      first_pass(ranges);
+      const Ranges* used = &ranges;
+      if (n_used < n) {
+        // is what was left out provably negligible?
+        const double mu_max =
+          (degree > 0) ? std::max(std::fabs(s1), std::fabs(s2)) / s0 : 0.0;
+        const double slack = radius + mu_max + 1.0;
+        const double left_out = static_cast<double>(n - n_used) * tail_term *
+                                w_max * slack * slack;
+        const bool negligible =
+          (mu_max + 2.0 <= radius) && (left_out <= tau * s0) &&
+          (!weighted || (left_out <= tau * std::fabs(sq)));
+        if (!negligible) {
+          used = &all;
+          first_pass(all);
         }
       }
 
@@ -233,27 +336,31 @@ TllBicop::fit_local_likelihood(const Eigen::MatrixXd& x,
           const Packet m1 = ei::pset1<Packet>(mu(0));
           const Packet m2 = ei::pset1<Packet>(mu(1));
           Packet a11 = ei::pset1<Packet>(0.0), a12 = a11, a22 = a11;
-          Eigen::Index d = 0;
-          for (; d + ps <= n; d += ps) {
-            const Packet kv = ei::ploadu<Packet>(kern.data() + d);
-            const Packet c1 =
-              ei::psub(ei::psub(ei::ploadu<Packet>(zd1 + d), pz1), m1);
-            const Packet c2 =
-              ei::psub(ei::psub(ei::ploadu<Packet>(zd2 + d), pz2), m2);
-            const Packet k1 = ei::pmul(c1, kv);
-            a11 = ei::padd(a11, ei::pmul(c1, k1));
-            a12 = ei::padd(a12, ei::pmul(c2, k1));
-            a22 = ei::padd(a22, ei::pmul(c2, ei::pmul(c2, kv)));
+          double s11 = 0.0, s12 = 0.0, s22 = 0.0;
+          for (const auto& range : *used) {
+            Eigen::Index d = range.first;
+            for (; d + ps <= range.second; d += ps) {
+              const Packet kv = ei::ploadu<Packet>(kern.data() + d);
+              const Packet c1 =
+                ei::psub(ei::psub(ei::ploadu<Packet>(zd1 + d), pz1), m1);
+              const Packet c2 =
+                ei::psub(ei::psub(ei::ploadu<Packet>(zd2 + d), pz2), m2);
+              const Packet k1 = ei::pmul(c1, kv);
+              a11 = ei::padd(a11, ei::pmul(c1, k1));
+              a12 = ei::padd(a12, ei::pmul(c2, k1));
+              a22 = ei::padd(a22, ei::pmul(c2, ei::pmul(c2, kv)));
+            }
+            for (; d < range.second; ++d) {
+              const double c1 = (zd1[d] - zk1) - mu(0);
+              const double c2 = (zd2[d] - zk2) - mu(1);
+              s11 += c1 * (c1 * kern(d));
+              s12 += c2 * (c1 * kern(d));
+              s22 += c2 * (c2 * kern(d));
+            }
           }
-          double s11 = ei::predux(a11), s12 = ei::predux(a12),
-                 s22 = ei::predux(a22);
-          for (; d < n; ++d) {
-            const double c1 = (zd1[d] - zk1) - mu(0);
-            const double c2 = (zd2[d] - zk2) - mu(1);
-            s11 += c1 * (c1 * kern(d));
-            s12 += c2 * (c1 * kern(d));
-            s22 += c2 * (c2 * kern(d));
-          }
+          s11 += ei::predux(a11);
+          s12 += ei::predux(a12);
+          s22 += ei::predux(a22);
           S(0, 0) = s11 / s0;
           S(0, 1) = s12 / s0;
           S(1, 0) = S(0, 1);
