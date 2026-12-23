@@ -567,7 +567,14 @@ ace(const Eigen::MatrixXd& data,                        // data
     double inner_abs_err = 1.0;
 
     // inner loop (expectation of the second variable given the first)
-    while (inner_iter <= inner_iter_max && inner_abs_err > inner_abs_tol) {
+    //
+    // The first column does not change inside this loop, so a second pass
+    // would recompute the very same second column and find a zero change in
+    // the error: the loop always ends after at most two passes, and the second
+    // is a bit-identical repetition of the first. It is skipped, which saves a
+    // third of the smoothing work without changing a single bit.
+    while (inner_iter <= std::min<size_t>(inner_iter_max, 1) &&
+           inner_abs_err > inner_abs_tol) {
       // conditional expectation
       phi.col(1) =
         cef(phi.col(0).cwiseProduct(w), ind.col(1), ranks.col(1), wl, ws);
