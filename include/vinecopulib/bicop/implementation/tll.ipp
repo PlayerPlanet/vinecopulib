@@ -8,6 +8,8 @@
 #include <vinecopulib/bicop/family.hpp>
 #include <vinecopulib/misc/tools_interpolation.hpp>
 #include <vinecopulib/misc/tools_stats.hpp>
+#include <vinecopulib/misc/tools_stl.hpp>
+#include <vinecopulib/misc/tools_thread.hpp>
 #include <wdm/eigen.hpp>
 
 namespace vinecopulib {
@@ -84,6 +86,8 @@ chol22(const Eigen::Matrix2d& B)
 //! @param method Order of local polynomial approximation; either `"constant"`,
 //!   `"linear"`, or `"quadratic"`.
 //! @param weights Vector of weights for the observations
+//! @param num_threads Number of threads to spread the evaluation points over;
+//!   the result does not depend on it.
 //! @return a two-column matrix; first column is estimated density, second
 //!    column is influence of evaluation point.
 inline Eigen::MatrixXd
@@ -91,7 +95,8 @@ TllBicop::fit_local_likelihood(const Eigen::MatrixXd& x,
                                const Eigen::MatrixXd& x_data,
                                const Eigen::Matrix2d& B,
                                const std::string& method,
-                               const Eigen::VectorXd& weights)
+                               const Eigen::VectorXd& weights,
+                               size_t num_threads)
 {
   using Packet = Eigen::internal::packet_traits<double>::type;
   constexpr Eigen::Index ps = Eigen::internal::packet_traits<double>::size;
@@ -278,8 +283,17 @@ TllBicop::fit_local_likelihood(const Eigen::MatrixXd& x,
     }
   };
 
-  for (size_t r = 0; r + 1 < run_start.size(); ++r) {
-    fit_run(r);
+  const size_t n_runs = run_start.size() - 1;
+  if ((num_threads > 1) && (n_runs > 1)) {
+    // each run writes its own rows of `res`; results do not depend on the
+    // number of threads
+    tools_thread::ThreadPool pool(std::min(num_threads, n_runs));
+    pool.map(fit_run, tools_stl::seq_int(0, n_runs));
+    pool.wait();
+  } else {
+    for (size_t r = 0; r < n_runs; ++r) {
+      fit_run(r);
+    }
   }
 
   if (weights.size() > 0) {
@@ -470,7 +484,8 @@ TllBicop::fit(const Eigen::MatrixXd& data,
   }
 
   // compute the density estimator (first column estimate, second influence)
-  Eigen::MatrixXd ll_fit = fit_local_likelihood(z, z_data, B, method, weights);
+  Eigen::MatrixXd ll_fit =
+    fit_local_likelihood(z, z_data, B, method, weights, num_threads_);
 
   // transform density estimate to copula scale
   Eigen::VectorXd c =
