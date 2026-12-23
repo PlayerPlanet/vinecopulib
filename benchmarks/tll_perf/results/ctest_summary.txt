@@ -1,0 +1,7 @@
+Upstream test suite (cmake -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON, R parity tests on,
+VineCopula 2.6 from CRAN in R_LIBS_USER), branch tip, gcc 13.3:
+  ctest -j4:                99% tests passed, 5 tests failed out of 817
+  ctest --rerun-failed -j1: 100% tests passed, 0 tests failed out of 5
+The 5 first-run failures were parametric_bicop_derivatives_match_R tests that each install
+tnagler/VineCopula from GitHub into the same R library in parallel ("failed to lock directory");
+run serially they pass. They do not involve the tll family.
